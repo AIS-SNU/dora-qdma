@@ -26,8 +26,11 @@
  */
 #include <linux/types.h>
 #include <linux/dma-mapping.h>
+#include <linux/scatterlist.h>
 #include <linux/interrupt.h>
 #include <linux/pci.h>
+#include <linux/blkdev.h>
+#include <linux/genhd.h>
 
 #include "libqdma_export.h"
 #include "qdma_mbox.h"
@@ -327,6 +330,18 @@ struct xlnx_dma_dev {
 	u64 ping_pong_lat_min;
 	/** avg ping_pong latency */
 	u64 ping_pong_lat_total;
+	/** buffer pool for FPGA access via IOMMU */
+	struct mutex fs_alloc_lock;
+	unsigned int fs_alloc_gib;
+	bool fs_fpga_owned;
+	unsigned int fs_recovery;
+	struct page **buf_pages;
+	unsigned int buf_num_pages;
+	unsigned int buf_page_order;
+	struct sg_table buf_sgt;
+	void __iomem *fs_offset_regs;
+	struct gendisk *buf_disk;
+
 	/**< for upper layer calling function */
 	unsigned int dev_ulf_extra[0];
 
@@ -499,6 +514,23 @@ int xdev_list_dump(char *buf, int buflen);
 int xdev_check_hndl(const char *fname,
 			struct pci_dev *pdev, unsigned long hndl);
 
+enum qdma_fs_recovery {
+	QDMA_FS_FLR = BIT(0),
+	QDMA_FS_AER = BIT(1),
+	QDMA_FS_REBIND = BIT(2),
+};
+
+static inline bool qdma_pci_io_blocked(struct xlnx_dma_dev *xdev)
+{
+	return READ_ONCE(xdev->fs_recovery) || pci_channel_offline(xdev->conf.pdev);
+}
+
+void qdma_fs_cancel_quarantine_work(void);
+void qdma_fs_set_recovery(struct xlnx_dma_dev *xdev, enum qdma_fs_recovery reason,
+			  bool active);
+int qdma_fs_restore(struct xlnx_dma_dev *xdev);
+int qdma_fs_set_owner(struct xlnx_dma_dev *xdev, bool fpga);
+int qdma_buf_pool_alloc(struct xlnx_dma_dev *xdev, unsigned int size_gib);
 
 #ifdef __QDMA_VF__
 /*****************************************************************************/

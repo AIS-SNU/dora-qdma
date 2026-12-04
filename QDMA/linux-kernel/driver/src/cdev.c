@@ -175,6 +175,8 @@ static int cdev_gen_open(struct inode *inode, struct file *file)
 						cdev);
 	int rv = 0;
 
+	if (qdma_pci_io_blocked((struct xlnx_dma_dev *)xcdev->xcb->xpdev->dev_hndl))
+		return -EIO;
 	file->private_data = xcdev;
 	if (xcdev->fp_open_extra) {
 		rv = xcdev->fp_open_extra(xcdev);
@@ -386,6 +388,8 @@ static ssize_t cdev_gen_read_write(struct file *file, char __user *buf,
 		return -EINVAL;
 	}
 
+	if (qdma_pci_io_blocked((struct xlnx_dma_dev *)xcdev->xcb->xpdev->dev_hndl))
+		return -EIO;
 	if (!xcdev->fp_rw) {
 		pr_err("file 0x%p, %s, NO rw, 0x%p,%llu, pos %llu, W %d.\n",
 			file, xcdev->name, buf, (u64)count, (u64)*pos, write);
@@ -436,6 +440,20 @@ static ssize_t cdev_gen_read(struct file *file, char __user *buf,
 	return cdev_gen_read_write(file, (char *)buf, count, pos, 0);
 }
 
+/* A recovery rejection occurs before the driver takes any batch requests */
+static void cdev_free_rejected_batch(struct cdev_async_io *caio)
+{
+	unsigned long i;
+
+	caio->iocb->private = NULL;
+	for (i = 0; i < caio->req_count; i++) {
+		unmap_user_buf(&caio->qiocb[i], caio->qiocb[i].req.write);
+		iocb_release(&caio->qiocb[i]);
+	}
+	kfree(caio->qiocb);
+	kmem_cache_free(cdev_cache, caio);
+}
+
 static ssize_t cdev_aio_write(struct kiocb *iocb, const struct iovec *io,
 				unsigned long count, loff_t pos)
 {
@@ -452,6 +470,8 @@ static ssize_t cdev_aio_write(struct kiocb *iocb, const struct iovec *io,
 		return -EINVAL;
 	}
 
+	if (qdma_pci_io_blocked((struct xlnx_dma_dev *)xcdev->xcb->xpdev->dev_hndl))
+		return -EIO;
 	if (!xcdev->fp_rw) {
 		pr_err("No Read write handler assigned\n");
 		return -EINVAL;
@@ -500,7 +520,9 @@ static ssize_t cdev_aio_write(struct kiocb *iocb, const struct iovec *io,
 		qhndl = xcdev->h2c_qhndl;
 		rv = xcdev->fp_aiorw(xcdev->xcb->xpdev->dev_hndl, qhndl,
 				     caio->req_count, caio->reqv);
-		if (rv >= 0)
+		if (rv == -ESHUTDOWN)
+			cdev_free_rejected_batch(caio);
+		else if (rv >= 0)
 			rv = -EIOCBQUEUED;
 	} else {
 		pr_err("failed with %d for %lu reqs", rv, caio->req_count);
@@ -527,6 +549,8 @@ static ssize_t cdev_aio_read(struct kiocb *iocb, const struct iovec *io,
 		return -EINVAL;
 	}
 
+	if (qdma_pci_io_blocked((struct xlnx_dma_dev *)xcdev->xcb->xpdev->dev_hndl))
+		return -EIO;
 	if (!xcdev->fp_rw) {
 		pr_err("No Read write handler assigned\n");
 		return -EINVAL;
@@ -574,7 +598,9 @@ static ssize_t cdev_aio_read(struct kiocb *iocb, const struct iovec *io,
 		qhndl = xcdev->c2h_qhndl;
 		rv = xcdev->fp_aiorw(xcdev->xcb->xpdev->dev_hndl, qhndl,
 				     caio->req_count, caio->reqv);
-		if (rv >= 0)
+		if (rv == -ESHUTDOWN)
+			cdev_free_rejected_batch(caio);
+		else if (rv >= 0)
 			rv = -EIOCBQUEUED;
 	} else {
 		pr_err("failed with %d for %lu reqs", rv, caio->req_count);

@@ -28,9 +28,11 @@
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/mm.h>
+#include <linux/module.h>
 #include <linux/errno.h>
 #include <linux/sched.h>
 #include <linux/vmalloc.h>
+#include <linux/iommu.h>
 #include <linux/delay.h>
 
 #include "qdma_regs.h"
@@ -609,6 +611,10 @@ static int xdev_identify_bars(struct xlnx_dma_dev *xdev, struct pci_dev *pdev)
 	return rv;
 }
 
+#ifndef __QDMA_VF__
+static void qdma_err_mon(struct work_struct *work);
+#endif
+
 /*****************************************************************************/
 /**
  * xdev_alloc() - allocate the dma device
@@ -630,6 +636,11 @@ static struct xlnx_dma_dev *xdev_alloc(struct qdma_dev_conf *conf)
 
 	spin_lock_init(&xdev->hw_prg_lock);
 	spin_lock_init(&xdev->lock);
+	mutex_init(&xdev->fs_alloc_lock);
+#ifndef __QDMA_VF__
+	spin_lock_init(&xdev->err_lock);
+	INIT_DELAYED_WORK(&xdev->err_mon, qdma_err_mon);
+#endif
 
 	/* create a driver to device reference */
 	memcpy(&xdev->conf, conf, sizeof(*conf));
@@ -660,7 +671,8 @@ static void qdma_err_mon(struct work_struct *work)
 	spin_lock(&xdev->err_lock);
 
 	if (xdev->err_mon_cancel == 0) {
-		xdev->hw.qdma_hw_error_process(xdev);
+		if (!qdma_pci_io_blocked(xdev))
+			xdev->hw.qdma_hw_error_process(xdev);
 		schedule_delayed_work(dwork, msecs_to_jiffies(1000));/* 1 sec */
 	}
 	spin_unlock(&xdev->err_lock);
@@ -701,6 +713,9 @@ int qdma_device_offline(struct pci_dev *pdev, unsigned long dev_hndl,
 		return -EINVAL;
 	}
 
+	if (reset)
+		qdma_fs_set_recovery(xdev, QDMA_FS_FLR, true);
+
 	if (xlnx_dma_device_flag_check(xdev, XDEV_FLAG_OFFLINE)) {
 #ifdef __QDMA_VF__
 		if (xdev->workq != NULL) {
@@ -738,8 +753,8 @@ int qdma_device_offline(struct pci_dev *pdev, unsigned long dev_hndl,
 		pr_debug("Cancelling delayed work");
 		spin_lock(&xdev->err_lock);
 		xdev->err_mon_cancel = 1;
-		cancel_delayed_work_sync(&xdev->err_mon);
 		spin_unlock(&xdev->err_lock);
+		cancel_delayed_work_sync(&xdev->err_mon);
 	}
 #endif
 
@@ -805,11 +820,77 @@ int qdma_device_offline(struct pci_dev *pdev, unsigned long dev_hndl,
 	if (xdev->conf.qdma_drv_mode != POLL_MODE)
 		xdev->mbox.rx_poll = 0;
 
+	/* The PCI core saves the command register after reset_prepare returns */
+	if (reset && READ_ONCE(xdev->fs_alloc_gib))
+		pci_clear_master(pdev);
+
 	xdev_flag_set(xdev, XDEV_FLAG_OFFLINE);
 	if (xdev->dev_cap.mailbox_en)
 		qdma_mbox_cleanup(xdev);
 
 	return 0;
+}
+
+#define QDMA_FS_MAX_GIB		128
+#define QDMA_FS_GUEST_BASE	0x280000000ULL
+
+/* The bridge adds one offset to every guest filesystem address */
+static bool dora_fs_dma_contiguous(struct sg_table *sgt, u64 size)
+{
+	struct scatterlist *sg;
+	u64 base = sg_dma_address(sgt->sgl);
+	u64 mapped = 0, last;
+	unsigned int i;
+
+	if (!size || check_add_overflow(base, size - 1, &last))
+		return false;
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		unsigned int len = sg_dma_len(sg);
+
+		if (!len || len > size - mapped || sg_dma_address(sg) != base + mapped)
+			return false;
+		mapped += len;
+	}
+	return mapped == size;
+}
+
+static int dora_fs_program_offset(struct xlnx_dma_dev *xdev)
+{
+	u64 offset = (u64)sg_dma_address(xdev->buf_sgt.sgl) - QDMA_FS_GUEST_BASE;
+
+	iowrite32(lower_32_bits(offset), xdev->fs_offset_regs);
+	iowrite32(upper_32_bits(offset), xdev->fs_offset_regs + 4);
+	/* Flush posted writes through the readable QDMA configuration BAR */
+	return ioread32(xdev->regs) == U32_MAX ? -EIO : 0;
+}
+
+void qdma_fs_set_recovery(struct xlnx_dma_dev *xdev, enum qdma_fs_recovery reason,
+			  bool active)
+{
+	struct gendisk *disk;
+
+	mutex_lock(&xdev->fs_alloc_lock);
+	disk = xdev->buf_disk;
+	if (disk)
+		mutex_lock(&disk->open_mutex);
+	if (active)
+		WRITE_ONCE(xdev->fs_recovery, xdev->fs_recovery | reason);
+	else
+		WRITE_ONCE(xdev->fs_recovery, xdev->fs_recovery & ~reason);
+	if (disk)
+		mutex_unlock(&disk->open_mutex);
+	mutex_unlock(&xdev->fs_alloc_lock);
+}
+
+int qdma_fs_restore(struct xlnx_dma_dev *xdev)
+{
+	int rv = 0;
+
+	mutex_lock(&xdev->fs_alloc_lock);
+	if (xdev->fs_alloc_gib)
+		rv = dora_fs_program_offset(xdev);
+	mutex_unlock(&xdev->fs_alloc_lock);
+	return rv;
 }
 
 /*****************************************************************************/
@@ -853,6 +934,18 @@ int qdma_device_online(struct pci_dev *pdev, unsigned long dev_hndl, int reset)
 		return -EINVAL;
 	}
 #endif
+
+	if (reset && (READ_ONCE(xdev->fs_recovery) & (QDMA_FS_AER | QDMA_FS_REBIND)))
+		return -EIO;
+
+	if (reset && READ_ONCE(xdev->fs_alloc_gib)) {
+		rv = qdma_fs_restore(xdev);
+		if (rv) {
+			dev_err(&pdev->dev, "Filesystem bridge unavailable after function reset\n");
+			return rv;
+		}
+		pci_set_master(pdev);
+	}
 
 	if (xdev->conf.qdma_drv_mode != POLL_MODE &&
 			xdev->conf.qdma_drv_mode != LEGACY_INTR_MODE) {
@@ -910,9 +1003,9 @@ int qdma_device_online(struct pci_dev *pdev, unsigned long dev_hndl, int reset)
 			return -EINVAL;
 		}
 
-		spin_lock_init(&xdev->err_lock);
+		spin_lock(&xdev->err_lock);
 		xdev->err_mon_cancel = 0;
-		INIT_DELAYED_WORK(&xdev->err_mon, qdma_err_mon);
+		spin_unlock(&xdev->err_lock);
 		schedule_delayed_work(&xdev->err_mon,
 					  msecs_to_jiffies(1000));
 	}
@@ -954,7 +1047,364 @@ int qdma_device_online(struct pci_dev *pdev, unsigned long dev_hndl, int reset)
 
 #endif
 
+	if (reset)
+		qdma_fs_set_recovery(xdev, QDMA_FS_FLR, false);
+
 	return 0;
+}
+
+/* The block layer holds disk->open_mutex while admitting a new opener */
+static int buf_open(struct block_device *bdev, fmode_t mode)
+{
+	struct xlnx_dma_dev *xdev = bdev->bd_disk->private_data;
+
+	if (!xdev)
+		return -ENODEV;
+	return xdev->fs_fpga_owned || xdev->fs_recovery ? -EBUSY : 0;
+}
+
+int qdma_fs_set_owner(struct xlnx_dma_dev *xdev, bool fpga)
+{
+	struct gendisk *disk = xdev->buf_disk;
+	struct device *dev = &xdev->conf.pdev->dev;
+	int rv = 0;
+
+	lockdep_assert_held(&xdev->fs_alloc_lock);
+	if (!disk)
+		return -ENODEV;
+
+	mutex_lock(&disk->open_mutex);
+	if (xdev->fs_recovery || pci_channel_offline(xdev->conf.pdev)) {
+		rv = -EBUSY;
+		goto out;
+	}
+	if (xdev->fs_fpga_owned == fpga)
+		goto out;
+	if (fpga) {
+		if (disk->part0->bd_openers) {
+			rv = -EBUSY;
+			goto out;
+		}
+		dma_sync_sgtable_for_device(dev, &xdev->buf_sgt, DMA_BIDIRECTIONAL);
+	} else {
+		dma_sync_sgtable_for_cpu(dev, &xdev->buf_sgt, DMA_BIDIRECTIONAL);
+	}
+	xdev->fs_fpga_owned = fpga;
+out:
+	mutex_unlock(&disk->open_mutex);
+	return rv;
+}
+
+static blk_qc_t buf_submit_bio(struct bio *bio)
+{
+	struct gendisk *disk = bio->bi_bdev->bd_disk;
+	struct xlnx_dma_dev *xdev = disk->private_data;
+	struct bio_vec bvec;
+	struct bvec_iter iter;
+	u64 pos = (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT;
+	unsigned int shift = PAGE_SHIFT + xdev->buf_page_order;
+	size_t page_size = 1UL << shift;
+
+	switch (bio_op(bio)) {
+	case REQ_OP_FLUSH:
+		goto done;
+	case REQ_OP_READ:
+	case REQ_OP_WRITE:
+		break;
+	default:
+		bio->bi_status = BLK_STS_NOTSUPP;
+		goto done;
+	}
+	if (bio_end_sector(bio) > get_capacity(disk)) {
+		bio_io_error(bio);
+		return BLK_QC_T_NONE;
+	}
+	bio_for_each_segment(bvec, bio, iter) {
+		void *addr = bvec_kmap_local(&bvec);
+		size_t copied = 0;
+
+		while (copied < bvec.bv_len) {
+			size_t off = pos & (page_size - 1);
+			size_t len = min_t(size_t, bvec.bv_len - copied, page_size - off);
+			void *buf = page_address(xdev->buf_pages[pos >> shift]) + off;
+
+			if (bio_op(bio) == REQ_OP_READ)
+				memcpy(addr + copied, buf, len);
+			else
+				memcpy(buf, addr + copied, len);
+			pos += len;
+			copied += len;
+		}
+		kunmap_local(addr);
+	}
+done:
+	bio_endio(bio);
+	return BLK_QC_T_NONE;
+}
+
+static const struct block_device_operations buf_blk_ops = {
+	.owner		= THIS_MODULE,
+	.open		= buf_open,
+	.submit_bio	= buf_submit_bio,
+};
+
+static void dora_fs_free_pages(struct xlnx_dma_dev *xdev)
+{
+	while (xdev->buf_num_pages)
+		__free_pages(xdev->buf_pages[--xdev->buf_num_pages], xdev->buf_page_order);
+	kvfree(xdev->buf_pages);
+	xdev->buf_pages = NULL;
+}
+
+/* Keep the DMA window private until BAR2 programming and disk registration succeed */
+static int dora_fs_publish(struct xlnx_dma_dev *xdev)
+{
+	struct gendisk *disk;
+	u64 size = (u64)xdev->fs_alloc_gib << 30;
+	int rv;
+
+	if (xdev->buf_disk)
+		return dora_fs_program_offset(xdev);
+	disk = blk_alloc_disk(NUMA_NO_NODE);
+	if (!disk)
+		return -ENOMEM;
+	disk->fops = &buf_blk_ops;
+	disk->private_data = xdev;
+	snprintf(disk->disk_name, DISK_NAME_LEN, "qdma%05x-buf", xdev->conf.bdf);
+	set_capacity(disk, size >> SECTOR_SHIFT);
+	blk_queue_physical_block_size(disk->queue, PAGE_SIZE);
+	blk_queue_logical_block_size(disk->queue, 512);
+	rv = dora_fs_program_offset(xdev);
+	if (!rv)
+		rv = add_disk(disk);
+	if (rv) {
+		blk_cleanup_disk(disk);
+		return rv;
+	}
+	xdev->buf_disk = disk;
+	dev_info(&xdev->conf.pdev->dev, "%s: %u GiB filesystem at DMA address %pad\n",
+		 disk->disk_name, xdev->fs_alloc_gib, &sg_dma_address(xdev->buf_sgt.sgl));
+	return 0;
+}
+
+int qdma_buf_pool_alloc(struct xlnx_dma_dev *xdev, unsigned int size_gib)
+{
+	struct pci_dev *pdev = xdev->conf.pdev;
+	struct device *dev = &pdev->dev;
+	struct iommu_domain *domain;
+	struct scatterlist *sg;
+	u64 size = (u64)size_gib << 30;
+	unsigned int i, num_pages, page_size, max_seg;
+	int rv;
+
+	lockdep_assert_held(&xdev->fs_alloc_lock);
+	if (!size_gib || size_gib > QDMA_FS_MAX_GIB || size > SIZE_MAX)
+		return -EINVAL;
+	if (pdev->vendor != PCI_VENDOR_ID_XILINX || pdev->device != 0x903f ||
+	    PCI_FUNC(pdev->devfn) || xdev->conf.bar_num_user != DEFAULT_USER_BAR ||
+	    !(pci_resource_flags(pdev, DEFAULT_USER_BAR) & IORESOURCE_MEM) ||
+	    pci_resource_len(pdev, DEFAULT_USER_BAR) < 8)
+		return -ENODEV;
+	if (pci_channel_offline(pdev) || xlnx_dma_device_flag_check(xdev, XDEV_FLAG_OFFLINE))
+		return -ENODEV;
+	if (xdev->fs_recovery)
+		return -EBUSY;
+	if (xdev->fs_alloc_gib) {
+		if (xdev->fs_alloc_gib != size_gib)
+			return -EBUSY;
+		return dora_fs_publish(xdev);
+	}
+
+	domain = iommu_get_domain_for_dev(dev);
+	if (!domain || !iommu_is_dma_domain(domain))
+		return -EOPNOTSUPP;
+	max_seg = dma_get_max_seg_size(dev);
+	if (max_seg < PAGE_SIZE)
+		return -EOPNOTSUPP;
+	xdev->buf_page_order = min_t(unsigned int, 9, ilog2(max_seg >> PAGE_SHIFT));
+	page_size = PAGE_SIZE << xdev->buf_page_order;
+	num_pages = size >> (PAGE_SHIFT + xdev->buf_page_order);
+
+	xdev->fs_offset_regs = pci_iomap(pdev, DEFAULT_USER_BAR, 8);
+	if (!xdev->fs_offset_regs)
+		return -ENOMEM;
+	xdev->buf_pages = kvmalloc_array(num_pages, sizeof(*xdev->buf_pages), GFP_KERNEL);
+	if (!xdev->buf_pages) {
+		rv = -ENOMEM;
+		goto unmap_bar;
+	}
+	rv = sg_alloc_table(&xdev->buf_sgt, num_pages, GFP_KERNEL);
+	if (rv)
+		goto free_pages;
+	for_each_sgtable_sg(&xdev->buf_sgt, sg, i) {
+		struct page *page = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_RETRY_MAYFAIL,
+						xdev->buf_page_order);
+
+		if (!page) {
+			rv = -ENOMEM;
+			goto free_sg;
+		}
+		xdev->buf_pages[xdev->buf_num_pages++] = page;
+		sg_set_page(sg, page, page_size, 0);
+	}
+
+	rv = dma_map_sgtable(dev, &xdev->buf_sgt, DMA_BIDIRECTIONAL, 0);
+	if (rv)
+		goto free_sg;
+	if (!dora_fs_dma_contiguous(&xdev->buf_sgt, size)) {
+		dev_err(dev, "Filesystem requires a contiguous %u GiB DMA window\n", size_gib);
+		rv = -ERANGE;
+		goto unmap_dma;
+	}
+
+	/* Removal may retain these pages while an unresponsive endpoint drains */
+	if (!try_module_get(THIS_MODULE)) {
+		rv = -ENODEV;
+		goto unmap_dma;
+	}
+	dma_sync_sgtable_for_cpu(dev, &xdev->buf_sgt, DMA_BIDIRECTIONAL);
+	xdev->fs_alloc_gib = size_gib;
+	return dora_fs_publish(xdev);
+
+unmap_dma:
+	dma_unmap_sgtable(dev, &xdev->buf_sgt, DMA_BIDIRECTIONAL, 0);
+free_sg:
+	sg_free_table(&xdev->buf_sgt);
+free_pages:
+	dora_fs_free_pages(xdev);
+unmap_bar:
+	pci_iounmap(pdev, xdev->fs_offset_regs);
+	xdev->fs_offset_regs = NULL;
+	return rv;
+}
+
+static bool dora_fs_dma_stopped(struct pci_dev *pdev)
+{
+	u16 command, status;
+
+	/* A PCI error state alone does not confirm that outstanding DMA drained */
+	if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
+	    command & PCI_COMMAND_MASTER || !pci_is_pcie(pdev))
+		return false;
+	if (!pci_wait_for_pending_transaction(pdev))
+		return false;
+	return !pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) &&
+	       !(status & PCI_EXP_DEVSTA_TRPND);
+}
+
+static bool dora_fs_stop_dma(struct pci_dev *pdev)
+{
+	int rv;
+
+	pci_clear_master(pdev);
+	if (dora_fs_dma_stopped(pdev))
+		return true;
+	if (pci_channel_offline(pdev))
+		return false;
+
+	dev_warn(&pdev->dev, "Filesystem DMA drain timed out, attempting a function reset\n");
+	rv = pcie_reset_flr(pdev, false);
+	if (rv)
+		dev_warn(&pdev->dev, "Filesystem function reset failed: %d\n", rv);
+	pci_clear_master(pdev);
+	return dora_fs_dma_stopped(pdev);
+}
+
+static LIST_HEAD(fs_quarantine);
+static DEFINE_MUTEX(fs_quarantine_lock);
+
+static void dora_fs_release_quarantine(struct xlnx_dma_dev *xdev)
+{
+	list_del(&xdev->list_head);
+	dora_fs_free_pages(xdev);
+	dev_info(&xdev->conf.pdev->dev, "Released %u GiB of retained filesystem RAM\n",
+		 xdev->fs_alloc_gib);
+	pci_dev_put(xdev->conf.pdev);
+	kfree(xdev);
+	module_put(THIS_MODULE);
+}
+
+static void dora_fs_check_quarantine(struct work_struct *work);
+static DECLARE_DELAYED_WORK(fs_quarantine_work, dora_fs_check_quarantine);
+
+static void dora_fs_check_quarantine(struct work_struct *work)
+{
+	struct xlnx_dma_dev *xdev, *next;
+
+	mutex_lock(&fs_quarantine_lock);
+	list_for_each_entry_safe(xdev, next, &fs_quarantine, list_head) {
+		struct pci_dev *pdev = xdev->conf.pdev;
+		bool stopped;
+
+		if (!device_trylock(&pdev->dev))
+			continue;
+		stopped = device_is_registered(&pdev->dev) && !pdev->dev.driver &&
+			  dora_fs_dma_stopped(pdev);
+		device_unlock(&pdev->dev);
+		if (stopped)
+			dora_fs_release_quarantine(xdev);
+	}
+	if (!list_empty(&fs_quarantine))
+		schedule_delayed_work(&fs_quarantine_work, 5 * HZ);
+	mutex_unlock(&fs_quarantine_lock);
+}
+
+void qdma_fs_cancel_quarantine_work(void)
+{
+	cancel_delayed_work_sync(&fs_quarantine_work);
+}
+
+/* Probe holds the device lock. Check retained RAM before re-enabling DMA */
+static int dora_fs_check_rebind(struct pci_dev *pdev)
+{
+	struct xlnx_dma_dev *xdev, *next;
+	int rv = 0;
+
+	mutex_lock(&fs_quarantine_lock);
+	list_for_each_entry_safe(xdev, next, &fs_quarantine, list_head) {
+		if (strcmp(pci_name(pdev), pci_name(xdev->conf.pdev)))
+			continue;
+		pci_clear_master(pdev);
+		if (!dora_fs_dma_stopped(pdev)) {
+			rv = -EBUSY;
+			break;
+		}
+		dora_fs_release_quarantine(xdev);
+	}
+	mutex_unlock(&fs_quarantine_lock);
+	return rv;
+}
+
+static void qdma_buf_pool_free(struct xlnx_dma_dev *xdev)
+{
+	struct pci_dev *pdev = xdev->conf.pdev;
+	struct gendisk *disk = xdev->buf_disk;
+	bool stopped;
+
+	if (!xdev->fs_alloc_gib)
+		return;
+	if (disk) {
+		del_gendisk(disk);
+		mutex_lock(&disk->open_mutex);
+		disk->private_data = NULL;
+		mutex_unlock(&disk->open_mutex);
+		blk_cleanup_disk(disk);
+		xdev->buf_disk = NULL;
+	}
+
+	stopped = dora_fs_stop_dma(pdev);
+	/* Revoke the IOVA in its original domain before the function can rebind */
+	dma_unmap_sgtable(&pdev->dev, &xdev->buf_sgt, DMA_BIDIRECTIONAL, 0);
+	if (!stopped)
+		iommu_flush_iotlb_all(iommu_get_domain_for_dev(&pdev->dev));
+	sg_free_table(&xdev->buf_sgt);
+	pci_iounmap(pdev, xdev->fs_offset_regs);
+	xdev->fs_offset_regs = NULL;
+	if (stopped) {
+		dora_fs_free_pages(xdev);
+		xdev->fs_alloc_gib = 0;
+		module_put(THIS_MODULE);
+	}
 }
 
 /*****************************************************************************/
@@ -1006,6 +1456,12 @@ int qdma_device_open(const char *mod_name, struct qdma_dev_conf *conf,
 	pr_info("%s, %02x:%02x.%02x, pdev 0x%p, 0x%x:0x%x.\n",
 		mod_name, pdev->bus->number, PCI_SLOT(pdev->devfn),
 		PCI_FUNC(pdev->devfn), pdev, pdev->vendor, pdev->device);
+
+	if (pci_channel_offline(pdev))
+		return -ENODEV;
+	rv = dora_fs_check_rebind(pdev);
+	if (rv)
+		return rv;
 
 	xdev = xdev_find_by_pdev(pdev);
 	if (xdev) {
@@ -1178,7 +1634,7 @@ int qdma_device_open(const char *mod_name, struct qdma_dev_conf *conf,
 	rv = xdev_identify_bars(xdev, pdev);
 	if (rv < 0) {
 		pr_err("Failed to identify bars, err %d", rv);
-		goto unmap_bars;
+		goto cleanup_qdma;
 	}
 
 	memcpy(conf, &xdev->conf, sizeof(*conf));
@@ -1249,6 +1705,10 @@ int qdma_device_close(struct pci_dev *pdev, unsigned long dev_hndl)
 
 	qdma_device_offline(pdev, dev_hndl, XDEV_FLR_INACTIVE);
 
+	mutex_lock(&xdev->fs_alloc_lock);
+	qdma_buf_pool_free(xdev);
+	mutex_unlock(&xdev->fs_alloc_lock);
+
 #ifdef DEBUGFS
 	/** time to clean debugfs */
 	dbgfs_dev_exit(xdev);
@@ -1269,7 +1729,17 @@ int qdma_device_close(struct pci_dev *pdev, unsigned long dev_hndl)
 
 	xdev_list_remove(xdev);
 
-	kfree(xdev);
+	if (xdev->buf_pages) {
+		dev_err(&pdev->dev, "DMA drain unconfirmed, retaining %u GiB of filesystem RAM\n",
+			xdev->fs_alloc_gib);
+		pci_dev_get(pdev);
+		mutex_lock(&fs_quarantine_lock);
+		list_add_tail(&xdev->list_head, &fs_quarantine);
+		schedule_delayed_work(&fs_quarantine_work, HZ);
+		mutex_unlock(&fs_quarantine_lock);
+	} else {
+		kfree(xdev);
+	}
 
 	return 0;
 }

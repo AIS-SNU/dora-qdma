@@ -2402,6 +2402,9 @@ ssize_t qdma_request_submit(unsigned long dev_hndl, unsigned long id,
 		return -EINVAL;
 	}
 
+	if (qdma_pci_io_blocked(xdev))
+		return -ESHUTDOWN;
+
 	if (xdev_check_hndl(__func__, xdev->conf.pdev, dev_hndl) < 0) {
 		pr_err("Invalid dev_hndl passed");
 		return -EINVAL;
@@ -2535,6 +2538,9 @@ ssize_t qdma_batch_request_submit(unsigned long dev_hndl, unsigned long id,
 		pr_err("dev_hndl is NULL");
 		return -EINVAL;
 	}
+
+	if (qdma_pci_io_blocked(xdev))
+		return -ESHUTDOWN;
 
 	if (xdev_check_hndl(__func__, xdev->conf.pdev, dev_hndl) < 0) {
 		pr_err("Invalid dev_hndl passed");
