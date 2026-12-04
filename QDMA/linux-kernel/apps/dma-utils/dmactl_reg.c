@@ -417,9 +417,9 @@ int proc_reg_cmd(struct xcmd_info *xcmd)
 		v = reg_write_mmap(&xcmd->resp.dev_info, barno, xcmd);
 		if (v < 0)
 			return rv;
-		rv = reg_read_mmap(&xcmd->resp.dev_info, barno, xcmd);
+		/* rv = reg_read_mmap(&xcmd->resp.dev_info, barno, xcmd);
 		if (rv < 0)
-			return rv;
+			return rv; */
 		break;
 	case XNL_CMD_REG_DUMP:
 		print_seperator(xcmd);

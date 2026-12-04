@@ -113,6 +113,8 @@ clean:
 	done;
 	@-/bin/rm -f *.symvers eval.mak 2>/dev/null;
 	@rm -rf $(bin_dir)
+	@find driver/libqdma -name '*.o' -o -name '.*.o.cmd' | xargs rm -f 2>/dev/null;
+	@find driver/src -name '*.mod' -o -name '*.mod.c' -o -name '*.mod.o' | xargs rm -f 2>/dev/null;
 
 .PHONY: install-mods
 install-mods:

@@ -25,6 +25,7 @@
 #include <net/genetlink.h>
 
 #include "libqdma/libqdma_export.h"
+#include "libqdma/xdev.h"
 #include "qdma_mod.h"
 #include "qdma_nl.h"
 #include "nl.h"
@@ -782,6 +783,12 @@ static struct xlnx_pci_dev *xnl_rcv_check_xpdev(struct genl_info *info)
 	if (!xpdev) {
 		rv = -EINVAL;
 		/* err buffer populated by xpdev_find_by_idx*/
+		goto respond_error;
+	}
+
+	if (qdma_pci_io_blocked((struct xlnx_dma_dev *)xpdev->dev_hndl)) {
+		snprintf(err, sizeof(err), "QDMA unavailable during PCI recovery");
+		rv = -EIO;
 		goto respond_error;
 	}
 

@@ -82,6 +82,15 @@ static void xpdev_unmap_bar(struct xlnx_pci_dev *xpdev, void __iomem **regs);
 void qdma_flr_resource_free(unsigned long dev_hndl);
 #endif
 
+static struct xlnx_pci_dev *qdma_sysfs_device(struct device *dev)
+{
+	struct xlnx_pci_dev *xpdev = dev_get_drvdata(dev);
+
+	if (xpdev && qdma_pci_io_blocked((struct xlnx_dma_dev *)xpdev->dev_hndl))
+		return NULL;
+	return xpdev;
+}
+
 /*****************************************************************************/
 /**
  * funcname() -  handler to show the intr_rngsz configuration value
@@ -104,7 +113,7 @@ static ssize_t show_intr_rngsz(struct device *dev,
 	int len;
 	unsigned int rngsz = 0;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -139,7 +148,7 @@ static ssize_t set_intr_rngsz(struct device *dev,
 	unsigned int rngsz = 0;
 	int err = 0;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -176,7 +185,7 @@ static ssize_t show_qmax(struct device *dev,
 	int len;
 	unsigned int qmax = 0;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -196,7 +205,7 @@ static ssize_t set_qmax(struct device *dev,
 	unsigned int qmax = 0;
 	int err = 0;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 	err = kstrtouint(buf, 0, &qmax);
@@ -234,7 +243,7 @@ static ssize_t show_cmpl_status_acc(struct device *dev,
 	int len;
 	unsigned int cmpl_status_acc = 0;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -276,7 +285,7 @@ static ssize_t set_cmpl_status_acc(struct device *dev,
 	if (!pdev)
 		return -EINVAL;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -319,7 +328,7 @@ static ssize_t show_c2h_buf_sz(struct device *dev,
 	int i;
 	unsigned int c2h_buf_sz[QDMA_GLOBAL_CSR_ARRAY_SZ] = {0};
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -366,7 +375,7 @@ static ssize_t set_c2h_buf_sz(struct device *dev,
 	if (!pdev)
 		return -EINVAL;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -431,7 +440,7 @@ static ssize_t show_glbl_rng_sz(struct device *dev,
 	int i;
 	unsigned int glbl_ring_sz[QDMA_GLOBAL_CSR_ARRAY_SZ] = {0};
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -479,7 +488,7 @@ static ssize_t set_glbl_rng_sz(struct device *dev,
 	if (!pdev)
 		return -EINVAL;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -542,7 +551,7 @@ static ssize_t show_c2h_timer_cnt(struct device *dev,
 	int i;
 	unsigned int c2h_timer_cnt[QDMA_GLOBAL_CSR_ARRAY_SZ] = {0};
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -589,7 +598,7 @@ static ssize_t set_c2h_timer_cnt(struct device *dev,
 	if (!pdev)
 		return -EINVAL;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -657,7 +666,7 @@ static ssize_t show_c2h_cnt_th(struct device *dev,
 	int i;
 	unsigned int c2h_cnt_th[QDMA_GLOBAL_CSR_ARRAY_SZ] = {0};
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -705,7 +714,7 @@ static ssize_t set_c2h_cnt_th(struct device *dev,
 	if (!pdev)
 		return -EINVAL;
 
-	xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	xpdev = qdma_sysfs_device(dev);
 	if (!xpdev)
 		return -EINVAL;
 
@@ -773,7 +782,7 @@ static ssize_t set_qmax(struct device *dev,
 	unsigned int qmax = 0;
 	int err = 0;
 
-	_xpdev = (struct xlnx_pci_dev *)dev_get_drvdata(dev);
+	_xpdev = qdma_sysfs_device(dev);
 	if (!_xpdev)
 		return -EINVAL;
 
@@ -801,6 +810,83 @@ static DEVICE_ATTR(intr_rngsz, S_IWUSR | S_IRUGO,
 		show_intr_rngsz, set_intr_rngsz);
 
 #ifndef __QDMA_VF__
+static ssize_t fs_alloc_gib_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct xlnx_pci_dev *xpdev = dev_get_drvdata(dev);
+	struct xlnx_dma_dev *xdev;
+	unsigned int size_gib;
+
+	if (!xpdev)
+		return -ENODEV;
+	xdev = (struct xlnx_dma_dev *)xpdev->dev_hndl;
+	mutex_lock(&xdev->fs_alloc_lock);
+	size_gib = xdev->buf_disk ? xdev->fs_alloc_gib : 0;
+	mutex_unlock(&xdev->fs_alloc_lock);
+
+	return sysfs_emit(buf, "%u\n", size_gib);
+}
+
+static ssize_t fs_alloc_gib_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct xlnx_pci_dev *xpdev = dev_get_drvdata(dev);
+	struct xlnx_dma_dev *xdev;
+	unsigned int size_gib;
+	int err;
+
+	if (!xpdev)
+		return -ENODEV;
+	err = kstrtouint(buf, 10, &size_gib);
+	if (err)
+		return err;
+	xdev = (struct xlnx_dma_dev *)xpdev->dev_hndl;
+	mutex_lock(&xdev->fs_alloc_lock);
+	err = qdma_buf_pool_alloc(xdev, size_gib);
+	mutex_unlock(&xdev->fs_alloc_lock);
+
+	return err ? err : count;
+}
+
+static DEVICE_ATTR_RW(fs_alloc_gib);
+
+static ssize_t fs_owner_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct xlnx_pci_dev *xpdev = dev_get_drvdata(dev);
+	struct xlnx_dma_dev *xdev;
+	const char *owner = "none";
+
+	if (!xpdev)
+		return -ENODEV;
+	xdev = (struct xlnx_dma_dev *)xpdev->dev_hndl;
+	mutex_lock(&xdev->fs_alloc_lock);
+	if (xdev->buf_disk)
+		owner = xdev->fs_fpga_owned ? "fpga" : "host";
+	mutex_unlock(&xdev->fs_alloc_lock);
+	return sysfs_emit(buf, "%s\n", owner);
+}
+
+static ssize_t fs_owner_store(struct device *dev, struct device_attribute *attr,
+			      const char *buf, size_t count)
+{
+	struct xlnx_pci_dev *xpdev = dev_get_drvdata(dev);
+	struct xlnx_dma_dev *xdev;
+	bool fpga = sysfs_streq(buf, "fpga");
+	int rv;
+
+	if (!xpdev)
+		return -ENODEV;
+	if (!fpga && !sysfs_streq(buf, "host"))
+		return -EINVAL;
+	xdev = (struct xlnx_dma_dev *)xpdev->dev_hndl;
+	mutex_lock(&xdev->fs_alloc_lock);
+	rv = qdma_fs_set_owner(xdev, fpga);
+	mutex_unlock(&xdev->fs_alloc_lock);
+	return rv ? rv : count;
+}
+
+static DEVICE_ATTR_RW(fs_owner);
 static DEVICE_ATTR(buf_sz, S_IWUSR | S_IRUGO,
 		show_c2h_buf_sz, set_c2h_buf_sz);
 static DEVICE_ATTR(glbl_rng_sz, S_IWUSR | S_IRUGO,
@@ -816,6 +902,10 @@ static DEVICE_ATTR(cmpl_status_acc, S_IWUSR | S_IRUGO,
 static struct attribute *pci_device_attrs[] = {
 		&dev_attr_qmax.attr,
 		&dev_attr_intr_rngsz.attr,
+#ifndef __QDMA_VF__
+		&dev_attr_fs_alloc_gib.attr,
+			&dev_attr_fs_owner.attr,
+#endif
 		NULL,
 };
 
@@ -823,6 +913,8 @@ static struct attribute *pci_master_device_attrs[] = {
 		&dev_attr_qmax.attr,
 		&dev_attr_intr_rngsz.attr,
 #ifndef __QDMA_VF__
+		&dev_attr_fs_alloc_gib.attr,
+			&dev_attr_fs_owner.attr,
 		&dev_attr_buf_sz.attr,
 		&dev_attr_glbl_rng_sz.attr,
 		&dev_attr_c2h_timer_cnt.attr,
@@ -1230,6 +1322,11 @@ static void nl_work_handler_q_start(struct work_struct *work)
 		struct xlnx_qdata *qdata;
 
 q_start:
+		if (qdma_pci_io_blocked((struct xlnx_dma_dev *)xpdev->dev_hndl)) {
+			rv = -EIO;
+			snprintf(ebuf, nl_work->buflen, "QDMA unavailable during PCI recovery");
+			goto send_resp;
+		}
 		qdata = xpdev_queue_get(xpdev, qidx, q_type, 1, ebuf,
 					nl_work->buflen);
 		if (!qdata) {
@@ -1724,13 +1821,16 @@ static pci_ers_result_t qdma_error_detected(struct pci_dev *pdev,
 {
 	struct xlnx_pci_dev *xpdev = dev_get_drvdata(&pdev->dev);
 
+	if (!xpdev)
+		return PCI_ERS_RESULT_DISCONNECT;
+	qdma_fs_set_recovery((struct xlnx_dma_dev *)xpdev->dev_hndl, QDMA_FS_AER, true);
+
 	switch (state) {
 	case pci_channel_io_normal:
 		return PCI_ERS_RESULT_CAN_RECOVER;
 	case pci_channel_io_frozen:
 		pr_warn("dev 0x%p,0x%p, frozen state error, reset controller\n",
 			pdev, xpdev);
-		pci_disable_device(pdev);
 		return PCI_ERS_RESULT_NEED_RESET;
 	case pci_channel_io_perm_failure:
 		pr_warn("dev 0x%p,0x%p, failure state error, req. disconnect\n",
@@ -1744,22 +1844,14 @@ static pci_ers_result_t qdma_slot_reset(struct pci_dev *pdev)
 {
 	struct xlnx_pci_dev *xpdev = dev_get_drvdata(&pdev->dev);
 
-	if (!xpdev) {
-		pr_info("%s NOT attached.\n", dev_name(&pdev->dev));
-		return PCI_ERS_RESULT_DISCONNECT;
+	if (xpdev) {
+		/* The slot reset erased queue contexts still held by open files */
+		qdma_fs_set_recovery((struct xlnx_dma_dev *)xpdev->dev_hndl,
+				     QDMA_FS_REBIND, true);
+		pci_clear_master(pdev);
+		dev_err(&pdev->dev, "Slot reset invalidated QDMA queues; close queue files, rebind the driver and rerun setup\n");
 	}
-
-	pr_info("0x%p restart after slot reset\n", xpdev);
-	if (pci_enable_device_mem(pdev)) {
-		pr_info("0x%p failed to renable after slot reset\n", xpdev);
-		return PCI_ERS_RESULT_DISCONNECT;
-	}
-
-	pci_set_master(pdev);
-	pci_restore_state(pdev);
-	pci_save_state(pdev);
-
-	return PCI_ERS_RESULT_RECOVERED;
+	return PCI_ERS_RESULT_DISCONNECT;
 }
 
 static void qdma_error_resume(struct pci_dev *pdev)
@@ -1772,6 +1864,7 @@ static void qdma_error_resume(struct pci_dev *pdev)
 	}
 
 	pr_info("dev 0x%p,0x%p.\n", pdev, xpdev);
+	qdma_fs_set_recovery((struct xlnx_dma_dev *)xpdev->dev_hndl, QDMA_FS_AER, false);
 #ifdef RHEL_RELEASE_VERSION
 #if RHEL_RELEASE_VERSION(8, 3) > RHEL_RELEASE_CODE
 	pci_cleanup_aer_uncorrect_error_status(pdev);
@@ -1806,7 +1899,11 @@ static void qdma_reset_prepare(struct pci_dev *pdev)
 	struct xlnx_pci_dev *xpdev = dev_get_drvdata(&pdev->dev);
 	struct xlnx_dma_dev *xdev = NULL;
 
-	xdev = (struct xlnx_dma_dev *)(xpdev->dev_hndl);
+	if (!xpdev)
+		return;
+	xdev = (struct xlnx_dma_dev *)xpdev->dev_hndl;
+	if (READ_ONCE(xdev->fs_recovery) & (QDMA_FS_AER | QDMA_FS_REBIND))
+		return;
 	pr_info("%s pdev 0x%p, xdev 0x%p, hndl 0x%lx, qdma%05x.\n",
 		dev_name(&pdev->dev), pdev, xpdev, xpdev->dev_hndl, xpdev->idx);
 
@@ -1832,9 +1929,12 @@ static void qdma_reset_done(struct pci_dev *pdev)
 {
 	struct xlnx_pci_dev *xpdev = dev_get_drvdata(&pdev->dev);
 
+	if (!xpdev)
+		return;
 	pr_info("%s pdev 0x%p, xdev 0x%p, hndl 0x%lx, qdma%05x.\n",
 		dev_name(&pdev->dev), pdev, xpdev, xpdev->dev_hndl, xpdev->idx);
-	qdma_device_online(pdev, xpdev->dev_hndl, XDEV_FLR_ACTIVE);
+	if (qdma_device_online(pdev, xpdev->dev_hndl, XDEV_FLR_ACTIVE))
+		dev_err(&pdev->dev, "QDMA recovery failed after function reset\n");
 }
 
 #elif KERNEL_VERSION(3, 16, 0) <= LINUX_VERSION_CODE
@@ -1843,7 +1943,11 @@ static void qdma_reset_notify(struct pci_dev *pdev, bool prepare)
 	struct xlnx_pci_dev *xpdev = dev_get_drvdata(&pdev->dev);
 	struct xlnx_dma_dev *xdev = NULL;
 
-	xdev = (struct xlnx_dma_dev *)(xpdev->dev_hndl);
+	if (!xpdev)
+		return;
+	xdev = (struct xlnx_dma_dev *)xpdev->dev_hndl;
+	if (READ_ONCE(xdev->fs_recovery) & (QDMA_FS_AER | QDMA_FS_REBIND))
+		return;
 
 	pr_info("%s prepare %d, pdev 0x%p, xdev 0x%p, hndl 0x%lx, qdma%05x.\n",
 		dev_name(&pdev->dev), prepare, pdev, xpdev, xpdev->dev_hndl,
@@ -1918,6 +2022,7 @@ static void __exit qdma_mod_exit(void)
 {
 	/* unregister this driver from the PCI bus driver */
 	pci_unregister_driver(&pci_driver);
+	qdma_fs_cancel_quarantine_work();
 
 	xlnx_nl_exit();
 
